@@ -7,6 +7,7 @@ import { loadConfig } from "../src/config";
 import { HttpError } from "../src/errors";
 import { KeyedLock } from "../src/keyed-lock";
 import { isStrictlyInside, mapAbsPath, resolveItemFolder, resolveLibraryRoots } from "../src/paths";
+import { mergeJournalRating } from "../src/shared/journal-merge";
 import { mergeSidecarRecords } from "../src/shared/sidecar-merge";
 import { validateSidecarWrite } from "../src/validate";
 import { makeTempDir, record, writeBody } from "./helpers";
@@ -47,6 +48,27 @@ describe("mergeSidecarRecords (shared with LAABS Audio)", () => {
   it("keeps unknown fields on the winning record", () => {
     const newer = { ...record({ updatedAt: 99 }), color: "red" } as never;
     expect(mergeSidecarRecords([newer], [record()])[0]).toHaveProperty("color", "red");
+  });
+});
+
+describe("mergeJournalRating (shared with LAABS Audio)", () => {
+  const rating = (value: number | null, updatedAt: number) => ({ value, scale: "5-star", updatedAt });
+
+  it("keeps the newer rating", () => {
+    expect(mergeJournalRating(rating(5, 20), rating(3, 10))).toEqual(rating(5, 20));
+    expect(mergeJournalRating(rating(5, 10), rating(3, 20))).toEqual(rating(3, 20));
+  });
+
+  it("lets a clear win a tie, otherwise keeps remote", () => {
+    expect(mergeJournalRating(rating(null, 10), rating(3, 10))).toEqual(rating(null, 10));
+    expect(mergeJournalRating(rating(3, 10), rating(null, 10))).toEqual(rating(null, 10));
+    expect(mergeJournalRating(rating(4, 10), rating(3, 10))).toEqual(rating(3, 10));
+  });
+
+  it("falls back to whichever side exists", () => {
+    expect(mergeJournalRating(undefined, rating(3, 10))).toEqual(rating(3, 10));
+    expect(mergeJournalRating(rating(3, 10), null)).toEqual(rating(3, 10));
+    expect(mergeJournalRating(undefined, undefined)).toBeNull();
   });
 });
 

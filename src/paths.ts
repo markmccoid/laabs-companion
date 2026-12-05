@@ -85,7 +85,7 @@ export const resolveItemFolder = async (
     throw new HttpError(403, "path_not_allowed", "Item folder is outside the configured LIBRARY_ROOTS");
   }
   if (!(await fs.stat(realPath)).isDirectory()) {
-    throw new HttpError(409, "unsupported_item", "Single-file items have no folder for a Bookmark Sidecar");
+    throw new HttpError(409, "unsupported_item", "Single-file items have no folder for sidecar files");
   }
   return realPath;
 };

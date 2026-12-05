@@ -1,4 +1,5 @@
 import { HttpError } from "./errors";
+import { MAX_RATING_SCALE_LENGTH, type JournalSidecarWrite } from "./shared/journal-format";
 import type { BookmarkSidecarWrite } from "./shared/sidecar-format";
 
 type Json = Record<string, unknown>;
@@ -40,15 +41,18 @@ const validateRecord = (value: unknown, index: number) => {
  * Checks a `PUT` body's shape. Unknown fields, on the body and on records, are
  * allowed and preserved so a newer client's additions survive.
  */
+const validateItemInfo = (value: unknown) => {
+  if (!isObject(value)) return invalid("item must be an object");
+  for (const key of ["title", "author", "asin", "relPath"]) {
+    if (!isOptionalNullableString(value[key])) invalid(`item.${key} must be a string or null`);
+  }
+};
+
 export const validateSidecarWrite = (body: unknown): BookmarkSidecarWrite => {
   if (!isObject(body)) return invalid("Body must be a JSON object");
   if (body.mediaKind !== "book" && body.mediaKind !== "podcast") invalid('mediaKind must be "book" or "podcast"');
 
-  if (!isObject(body.item)) invalid("item must be an object");
-  const item = body.item as Json;
-  for (const key of ["title", "author", "asin", "relPath"]) {
-    if (!isOptionalNullableString(item[key])) invalid(`item.${key} must be a string or null`);
-  }
+  validateItemInfo(body.item);
 
   if (body.audioFingerprint !== null && body.audioFingerprint !== undefined) {
     const fingerprint = body.audioFingerprint;
@@ -76,4 +80,28 @@ export const validateSidecarWrite = (body: unknown): BookmarkSidecarWrite => {
   }
 
   return { ...body, audioFingerprint: body.audioFingerprint ?? null } as unknown as BookmarkSidecarWrite;
+};
+
+/**
+ * Checks a journal `PUT` body. `rating.value` is app-defined: any finite number,
+ * or null to clear it. `rating.scale` is stored as given. Unknown fields are
+ * allowed and preserved.
+ */
+export const validateJournalWrite = (body: unknown): JournalSidecarWrite => {
+  if (!isObject(body)) return invalid("Body must be a JSON object");
+  if (body.item !== undefined) validateItemInfo(body.item);
+
+  if (body.rating !== undefined) {
+    const rating = body.rating;
+    if (!isObject(rating)) return invalid("rating must be an object; clear a rating with { value: null, updatedAt }");
+    if (rating.value !== null && !isFiniteNumber(rating.value)) invalid("rating.value must be a number or null");
+    if (!isFiniteNumber(rating.updatedAt)) invalid("rating.updatedAt must be a number");
+    if (rating.scale !== undefined && rating.scale !== null) {
+      if (typeof rating.scale !== "string" || !rating.scale || rating.scale.length > MAX_RATING_SCALE_LENGTH) {
+        invalid(`rating.scale must be null or a string of 1–${MAX_RATING_SCALE_LENGTH} characters`);
+      }
+    }
+  }
+
+  return body as unknown as JournalSidecarWrite;
 };

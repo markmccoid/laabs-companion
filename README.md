@@ -193,14 +193,18 @@ Every `/v1` request needs `Authorization: Bearer <Audiobookshelf access token>`.
 
 | Method | Path | Result |
 |---|---|---|
-| `GET` | `/health` | `{ service, apiVersion: 1, schemaVersions: [1] }`. No auth. |
+| `GET` | `/health` | `{ service, apiVersion: 1, schemaVersions: [1], journalSchemaVersions: [1] }`. No auth. `journalSchemaVersions` is present when the Companion supports the journal. |
 | `GET` | `/v1/items/:libraryItemId/bookmarks` | `200` with the sidecar, or `404 no_sidecar`. |
 | `PUT` | `/v1/items/:libraryItemId/bookmarks` | Body `{ mediaKind, item, audioFingerprint, episodeFingerprints?, records }`. Merges records per record by `updatedAt` (on a tie the deletion wins, otherwise the stored copy). Returns the stored document. |
 | `PUT` | `/v1/items/:libraryItemId/bookmarks?mode=replace` | Replaces `records` after backing up the current file as a `.bak.json` dotfile. |
+| `GET` | `/v1/items/:libraryItemId/journal` | `200` with the Journal Sidecar, or `404 no_journal`. |
+| `PUT` | `/v1/items/:libraryItemId/journal` | Body `{ item?, rating?: { value, scale?, updatedAt } }`. Keeps whichever rating has the newer `updatedAt` (on a tie a cleared rating wins, otherwise the stored copy). A field left out is left unchanged. Returns the stored document. |
 
 On every write, the Companion sets `schemaVersion`, `absUserId`, `username`, `libraryItemId`, `mediaKind`, `item`, `audioFingerprint`, `episodeFingerprints`, `updatedAt` and `records`. Every other field, whether on the file, in the body, or on individual records, is preserved.
 
-**Sidecar Adoption.** After an Audiobookshelf rebuild, user ids change. When a user has no sidecar in a folder but exactly one other `.laabs.bookmarks.*.json` there has the same username (compared without case), the Companion renames that file to the new id and keeps using it.
+**Journal Sidecar.** Book-level data lives in a separate `.laabs.journal.<absUserId>.json`, so a bookmark `mode=replace` never touches it. For now it holds the rating. `rating.value` is any number, or `null` to clear the rating; LAABS Audio decides what it means, and the Companion doesn't check it against a range. `rating.scale` is an optional label for the scale the value was written in: `5-star` (1–5), `5-star-half` (0.5–5 in halves) or `10-star` (1–10). Other strings up to 50 characters are stored as given. If the journal file isn't valid JSON, a write backs it up as a `.bak.json` and starts a new one.
+
+**Sidecar Adoption.** After an Audiobookshelf rebuild, user ids change. When a user has no sidecar in a folder but exactly one other sidecar of the same kind (`.laabs.bookmarks.*.json` or `.laabs.journal.*.json`) there has the same username (compared without case), the Companion renames that file to the new id and keeps using it.
 
 **Errors** come back as `{ "error": "<code>", "message": "..." }`:
 
@@ -208,11 +212,11 @@ On every write, the Companion sets `schemaVersion`, `absUserId`, `username`, `li
 |---|---|
 | `401` | `missing_token`, `invalid_token` |
 | `403` | `no_access` (Audiobookshelf denies the item), `path_not_allowed` (the folder is outside `LIBRARY_ROOTS`) |
-| `404` | `no_sidecar`, `item_not_found`, `not_found` |
+| `404` | `no_sidecar`, `no_journal`, `item_not_found`, `not_found` |
 | `409` | `unsupported_item` (single-file item, which has no folder), `unsupported_schema` (the file was written by a newer schema) |
 | `413` | `body_too_large` |
 | `422` | `invalid_body`, `invalid_mode` |
-| `500` | `item_folder_missing` (check your mounts or `PATH_MAPPINGS`), `sidecar_unreadable` (corrupt JSON; a `mode=replace` backs it up and overwrites it) |
+| `500` | `item_folder_missing` (check your mounts or `PATH_MAPPINGS`), `sidecar_unreadable` (corrupt JSON; for bookmarks a `mode=replace` backs it up and overwrites it, for the journal any write does) |
 | `502` | `abs_unreachable`, `abs_error` |
 
 ## Development
