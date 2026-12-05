@@ -45,7 +45,7 @@ describe("LAABS Companion API against a mocked Audiobookshelf", () => {
       const response = await harness.request("GET", "/health", { token: null });
       expect(response).toEqual({
         status: 200,
-        body: { service: "laabs-companion", apiVersion: 1, schemaVersions: [1] },
+        body: { service: "laabs-companion", apiVersion: 1, schemaVersions: [1], journalSchemaVersions: [1] },
       });
     });
   });
@@ -358,6 +358,134 @@ describe("LAABS Companion API against a mocked Audiobookshelf", () => {
         JSON.stringify({ schemaVersion: 1, username: "mark", records: [record()] }),
       );
       expect((await harness.request("GET", `/v1/items/${BOOK_ID}/bookmarks`)).status).toBe(404);
+    });
+  });
+
+  describe("journal (rating)", () => {
+    const JOURNAL_MARK = ".laabs.journal.usr_mark.json";
+    const journalPath = `/v1/items/${BOOK_ID}/journal`;
+    const rate = (value: number | null, updatedAt: number, scale: string | null = "5-star", extra = {}) =>
+      harness.request("PUT", journalPath, { body: { rating: { value, scale, updatedAt }, ...extra } });
+
+    it("404s when the user has no journal", async () => {
+      const response = await harness.request("GET", journalPath);
+      expect(response.status).toBe(404);
+      expect(response.body.error).toBe("no_journal");
+    });
+
+    it("stores the rating and scale in its own dotfile, apart from bookmarks", async () => {
+      await harness.request("PUT", `/v1/items/${BOOK_ID}/bookmarks`, { body: writeBody() });
+      const response = await rate(4.5, 100, "5-star-half", { item: { title: "Dune" } });
+      expect(response).toEqual({
+        status: 200,
+        body: {
+          schemaVersion: 1,
+          absUserId: "usr_mark",
+          username: "mark",
+          libraryItemId: BOOK_ID,
+          item: { title: "Dune" },
+          updatedAt: clock,
+          rating: { value: 4.5, scale: "5-star-half", updatedAt: 100 },
+        },
+      });
+      expect(await listFolder()).toEqual(["01.mp3", JOURNAL_MARK, SIDECAR_MARK].sort());
+      expect(await readSidecar(JOURNAL_MARK)).toEqual(response.body);
+      expect((await readSidecar()).rating).toBeUndefined();
+      expect(await harness.request("GET", journalPath)).toEqual(response);
+    });
+
+    it("does not check the value against a range or the scale", async () => {
+      expect((await rate(87, 1, "my-100-point-scale")).body.rating).toEqual({
+        value: 87,
+        scale: "my-100-point-scale",
+        updatedAt: 1,
+      });
+      expect((await rate(7, 2, null)).body.rating).toEqual({ value: 7, scale: null, updatedAt: 2 });
+    });
+
+    it("keeps the newer rating by updatedAt", async () => {
+      await rate(3, 100);
+      expect((await rate(5, 50)).body.rating.value).toBe(3);
+      expect((await rate(8, 200, "10-star")).body.rating).toEqual({ value: 8, scale: "10-star", updatedAt: 200 });
+    });
+
+    it("lets a clear win a tie and stops a stale device bringing the rating back", async () => {
+      await rate(4, 100);
+      expect((await rate(null, 100)).body.rating.value).toBeNull();
+      expect((await rate(4, 100)).body.rating.value).toBeNull();
+      expect((await rate(4, 90)).body.rating.value).toBeNull();
+    });
+
+    it("leaves the rating and item alone when the body omits them, and keeps unknown fields", async () => {
+      await rate(4, 100, "5-star", { item: { title: "Dune" } });
+      const response = await harness.request("PUT", journalPath, { body: { notes: { text: "later", updatedAt: 5 } } });
+      expect(response.body).toMatchObject({
+        item: { title: "Dune" },
+        rating: { value: 4, updatedAt: 100 },
+        notes: { text: "later", updatedAt: 5 },
+      });
+    });
+
+    it("422s for a bad rating", async () => {
+      expect((await harness.request("PUT", journalPath, { body: { rating: null } })).status).toBe(422);
+      expect((await harness.request("PUT", journalPath, { body: { rating: { value: "4", updatedAt: 1 } } })).status).toBe(422);
+      expect((await harness.request("PUT", journalPath, { body: { rating: { value: 4 } } })).status).toBe(422);
+      expect(
+        (await harness.request("PUT", journalPath, { body: { rating: { value: 4, scale: "", updatedAt: 1 } } })).status,
+      ).toBe(422);
+      expect(
+        (await harness.request("PUT", journalPath, { body: { rating: { value: 4, scale: 5, updatedAt: 1 } } })).status,
+      ).toBe(422);
+      expect(await listFolder()).toEqual(["01.mp3"]);
+    });
+
+    it("backs up a corrupt journal and writes a fresh one", async () => {
+      await fs.writeFile(path.join(bookFolder, JOURNAL_MARK), "{corrupt");
+      expect((await harness.request("GET", journalPath)).status).toBe(500);
+      const response = await rate(4, 100);
+      expect(response.status).toBe(200);
+      const backup = (await listFolder()).find((name) => name.endsWith(".bak.json"))!;
+      expect(backup).toMatch(/^\.laabs\.journal\.usr_mark\.\d+\.bak\.json$/);
+      expect(await fs.readFile(path.join(bookFolder, backup), "utf8")).toBe("{corrupt");
+    });
+
+    it("refuses to write over a newer schemaVersion", async () => {
+      await fs.writeFile(path.join(bookFolder, JOURNAL_MARK), JSON.stringify({ schemaVersion: 2, username: "mark" }));
+      const response = await rate(4, 100);
+      expect(response.status).toBe(409);
+      expect(response.body.error).toBe("unsupported_schema");
+    });
+
+    it("adopts an orphaned journal by username, but never a bookmarks file", async () => {
+      await fs.writeFile(
+        path.join(bookFolder, ".laabs.bookmarks.usr_old.json"),
+        JSON.stringify({ schemaVersion: 1, username: "mark", records: [] }),
+      );
+      expect((await harness.request("GET", journalPath)).status).toBe(404);
+      await fs.writeFile(
+        path.join(bookFolder, ".laabs.journal.usr_old.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          absUserId: "usr_old",
+          username: "Mark",
+          libraryItemId: "li_before_rebuild",
+          item: {},
+          updatedAt: 1,
+          rating: { value: 9, scale: "10-star", updatedAt: 1 },
+        }),
+      );
+      const response = await harness.request("GET", journalPath);
+      expect(response.body).toMatchObject({ absUserId: "usr_mark", libraryItemId: BOOK_ID, rating: { value: 9 } });
+      expect(await listFolder()).toEqual(["01.mp3", ".laabs.bookmarks.usr_old.json", JOURNAL_MARK].sort());
+    });
+
+    it("keeps each user to their own journal", async () => {
+      await rate(4, 100);
+      expect((await harness.request("GET", journalPath, { token: "token-anna" })).status).toBe(404);
+    });
+
+    it("405s for other methods", async () => {
+      expect((await harness.request("DELETE", journalPath)).status).toBe(405);
     });
   });
 

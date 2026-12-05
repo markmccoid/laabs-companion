@@ -2,14 +2,16 @@ import http from "node:http";
 import { AbsClient, isSafeId } from "./abs-client";
 import type { CompanionConfig } from "./config";
 import { HttpError } from "./errors";
+import { JournalStore } from "./journal-store";
 import { resolveItemFolder } from "./paths";
+import { JOURNAL_SIDECAR_SCHEMA_VERSION } from "./shared/journal-format";
 import { BOOKMARK_SIDECAR_SCHEMA_VERSION } from "./shared/sidecar-format";
 import { SidecarStore, type WriteMode } from "./sidecar-store";
-import { validateSidecarWrite } from "./validate";
+import { validateJournalWrite, validateSidecarWrite } from "./validate";
 
 export const COMPANION_API_VERSION = 1;
 
-const ITEM_BOOKMARKS_ROUTE = /^\/v1\/items\/([^/]+)\/bookmarks\/?$/;
+const ITEM_ROUTE = /^\/v1\/items\/([^/]+)\/(bookmarks|journal)\/?$/;
 
 type Logger = Pick<Console, "info" | "warn" | "error">;
 
@@ -69,6 +71,7 @@ export const createRequestHandler = (config: CompanionConfig, deps: CompanionDep
     now: deps.now,
   });
   const store = new SidecarStore({ now: deps.now, logger });
+  const journal = new JournalStore({ now: deps.now, logger });
 
   /** Identity, library access, and the item's folder, all decided by ABS with the caller's token. */
   const authorizeItem = async (request: http.IncomingMessage, rawItemId: string) => {
@@ -83,7 +86,7 @@ export const createRequestHandler = (config: CompanionConfig, deps: CompanionDep
     if (!isSafeId(libraryItemId)) throw new HttpError(404, "item_not_found", "Library item not found");
     const item = await abs.getItem(libraryItemId, token);
     if (item.isFile) {
-      throw new HttpError(409, "unsupported_item", "Single-file items have no folder for a Bookmark Sidecar");
+      throw new HttpError(409, "unsupported_item", "Single-file items have no folder for sidecar files");
     }
     const folder = await resolveItemFolder(item.path, deps.realLibraryRoots, config.pathMappings);
     return { user, libraryItemId, folder };
@@ -101,12 +104,30 @@ export const createRequestHandler = (config: CompanionConfig, deps: CompanionDep
         service: "laabs-companion",
         apiVersion: COMPANION_API_VERSION,
         schemaVersions: [BOOKMARK_SIDECAR_SCHEMA_VERSION],
+        journalSchemaVersions: [JOURNAL_SIDECAR_SCHEMA_VERSION],
       });
       return;
     }
 
-    const route = ITEM_BOOKMARKS_ROUTE.exec(pathname);
+    const route = ITEM_ROUTE.exec(pathname);
     if (!route) throw new HttpError(404, "not_found", "Not found");
+
+    if (route[2] === "journal") {
+      if (request.method === "GET") {
+        const { user, libraryItemId, folder } = await authorizeItem(request, route[1]);
+        const document = await journal.read(folder, user, libraryItemId);
+        if (!document) throw new HttpError(404, "no_journal", "No Journal Sidecar for this item");
+        sendJson(response, 200, document);
+        return;
+      }
+      if (request.method === "PUT") {
+        const { user, libraryItemId, folder } = await authorizeItem(request, route[1]);
+        const body = validateJournalWrite(await readJsonBody(request, config.maxBodyBytes));
+        sendJson(response, 200, await journal.write(folder, user, libraryItemId, body));
+        return;
+      }
+      throw new HttpError(405, "method_not_allowed", "Use GET or PUT");
+    }
 
     if (request.method === "GET") {
       const { user, libraryItemId, folder } = await authorizeItem(request, route[1]);
